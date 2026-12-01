@@ -177,6 +177,7 @@ class XiangqiNet(nn.Module):
 
         # 对非法走法施加遮罩
         if legal_mask is not None:
+            legal_mask = legal_mask.to(policy_logits.device)
             policy_logits = policy_logits.clone()
             policy_logits[0, ~legal_mask] = -float('inf')
 

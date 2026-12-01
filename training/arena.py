@@ -3,11 +3,9 @@
 """
 
 import torch
-import numpy as np
 from typing import Optional
 
 from engine.game import Game
-from engine.move import Move
 from engine.board import Board
 from engine.move_gen import MoveGenerator
 from engine.constants import Color
@@ -17,7 +15,7 @@ from network.resnet import XiangqiNet
 from network.move_encoder import MoveEncoder
 from network.board_tensor import board_to_tensor
 
-from mcts.search import run_mcts, MCTSConfig
+from mcts.search import run_mcts, select_move_from_policy, MCTSConfig
 from config import ArenaConfig
 
 
@@ -46,6 +44,8 @@ class PitArena:
                 'n_games': int,
             }
         """
+        if self.config.num_games <= 0:
+            raise ValueError("评估对局数必须大于 0")
         mcts_cfg = MCTSConfig(
             num_simulations=self.config.mcts_simulations,
             c_puct=self.config.c_puct,
@@ -128,26 +128,10 @@ class PitArena:
                 mcts_cfg, self.device, add_noise=False,
             )
 
-            # 选择最佳走法 (温度小时接近 argmax)
-            if mcts_cfg.temperature < 1e-6:
-                best_idx = int(np.argmax(pi))
-            else:
-                pi_temp = pi ** (1.0 / mcts_cfg.temperature)
-                pi_temp /= pi_temp.sum()
-                best_idx = int(np.random.choice(len(pi_temp), p=pi_temp))
-
-            src_r, src_c, dst_r, dst_c = self.encoder.decode(best_idx)
-            move = Move(src_r, src_c, dst_r, dst_c)
-
-            if move not in game.legal_moves:
-                # 非法走法 (应该是 masked 了, 这里做防御)
-                # 随机选一个合法走法
-                legal = game.legal_moves
-                if not legal:
-                    break
-                move = legal[np.random.randint(len(legal))]
-
+            move = select_move_from_policy(pi, self.encoder)
             game.make_move(move)
             move_count += 1
 
-        return game._result, move_count
+        # 达到步数上限仍未结束时，按和棋返回，避免暴露内部状态并误报进行中。
+        result = game.result if game.is_over() else GameResult.DRAW
+        return result, move_count

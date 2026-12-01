@@ -30,7 +30,7 @@ from engine.rules import GameResult
 from network.move_encoder import MoveEncoder
 from network.resnet import XiangqiNet, NetworkConfig
 from mcts.search import run_mcts, select_move_from_policy
-from training.checkpoint import get_best_model_path, load_checkpoint
+from training.checkpoint import get_best_model_path, load_checkpoint, load_model
 
 # ═══════════════════════════════════════════════════════════
 # 显示常量
@@ -380,7 +380,7 @@ class ChineseChessGUI:
             self.game.board, self.net, self.encoder,
             play_config, DEVICE, add_noise=False,
         )
-        move = select_move_from_policy(pi, self.encoder, temperature=0.1)
+        move = select_move_from_policy(pi, self.encoder)
         self.last_move = (move.src_row, move.src_col,
                          move.dst_row, move.dst_col)
         self.game.make_move(move)
@@ -434,18 +434,16 @@ class ChineseChessGUI:
 
     def _undo(self):
         """悔棋: 撤销 AI 上一步 + 玩家上一步。"""
-        if self.game_over:
+        opening_moves = int(self.human_color == Color.BLACK)
+        if self.game_over or len(self.game._move_history) <= opening_moves:
             return
-        # 撤销两步 (AI + 玩家各一步)
-        for _ in range(2):
-            if len(self.game._move_history) > 0:
-                self.game.undo_move()
+        self.game.undo_move()
+        last_move = self.game.undo_move()
         self.selected = None
         self.legal_dests.clear()
-        if len(self.game._move_history) >= 2:
-            last_mv = self.game._move_history[-1]
-            self.last_move = (last_mv.src_row, last_mv.src_col,
-                            last_mv.dst_row, last_mv.dst_col)
+        if last_move is not None:
+            self.last_move = (last_move.src_row, last_move.src_col,
+                              last_move.dst_row, last_move.dst_col)
         else:
             self.last_move = None
 
@@ -470,15 +468,15 @@ def run_gui(args):
     print("[GUI] Loading model...")
     encoder = MoveEncoder()
     net_config = NetworkConfig(vocab_size=encoder.vocab_size)
-    net = XiangqiNet(net_config).to(DEVICE)
-    net.eval()
 
     model_path = args.model or get_best_model_path(CHECKPOINT_DIR)
-    if os.path.exists(model_path):
+    if args.model or os.path.exists(model_path):
         print(f"[GUI] Loading: {model_path}")
-        load_checkpoint(model_path, DEVICE, net=net)
+        net, _ = load_model(model_path, DEVICE, net_config)
     else:
+        net = XiangqiNet(net_config).to(DEVICE)
         print(f"[GUI] Warning: model not found at {model_path}, using random weights")
+    net.eval()
 
     color_map = {'red': Color.RED, 'black': Color.BLACK}
     human_color = color_map.get(args.color, Color.RED)

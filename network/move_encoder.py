@@ -100,18 +100,19 @@ class MoveEncoder:
         if not visit_counts:
             return pi
 
+        best_idx = max(visit_counts, key=visit_counts.get)
+        max_visits = visit_counts[best_idx]
+        if max_visits == 0:
+            return pi
+
         if temperature < 1e-8:
             # 温度接近 0 → argmax
-            best_idx = max(visit_counts, key=visit_counts.get)
             pi[best_idx] = 1.0
             return pi
 
         for idx, count in visit_counts.items():
-            pi[idx] = count ** (1.0 / temperature)
-
-        total = pi.sum()
-        if total > 0:
-            pi /= total
+            pi[idx] = (count / max_visits) ** (1.0 / temperature)
+        pi /= pi.sum()
         return pi
 
     # ── 辅助 ───────────────────────────────────────────

@@ -376,13 +376,14 @@ class MoveGenerator:
             if piece_color(p) == attacker and piece_type(p) == PieceType.PAWN:
                 return True
 
-        # 过河的兵可以左右攻击
-        for dc in [-1, 1]:
-            nc_check = c + dc
-            if in_board(r, nc_check):
-                p = int(self.board.grid[r, nc_check])
-                if piece_color(p) == attacker and piece_type(p) == PieceType.PAWN:
-                    return True
+        # 只有过河后的兵/卒可以左右攻击。
+        if not in_own_half(r, attacker):
+            for dc in [-1, 1]:
+                nc_check = c + dc
+                if in_board(r, nc_check):
+                    p = int(self.board.grid[r, nc_check])
+                    if piece_color(p) == attacker and piece_type(p) == PieceType.PAWN:
+                        return True
         return False
 
     def _attacked_by_flying_general(self, row: int, col: int, attacker: Color) -> bool:

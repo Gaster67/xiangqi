@@ -67,6 +67,7 @@ class BatchInference:
             mask = self._masks[i]
 
             if mask is not None:
+                mask = mask.to(logits.device)
                 logits = logits.clone()
                 logits[~mask] = -float('inf')
 

@@ -68,8 +68,8 @@ class MCTSNode:
         best_score = -float('inf')
 
         for move_idx, child in self.children.items():
-            # PUCT = Q + c_puct * P * sqrt(N_parent) / (1 + N_child)
-            q = child.q_value
+            # 子节点存的是对手视角的价值，选择落子时转换到当前走子方视角。
+            q = -child.q_value
             u = c_puct * child.prior_prob * parent_visits_sqrt / (
                 1.0 + child.effective_visits
             )

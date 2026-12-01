@@ -73,6 +73,10 @@ class Game:
         self._board_history.pop()
         self.board = self._board_history[-1]
         self.move_gen = MoveGenerator(self.board)
+        # 悔棋后从当前棋谱重建重复局面计数，避免旧分支污染后续判和。
+        self.rep_detector.clear()
+        for board in self._board_history:
+            self.rep_detector.record(board)
         self._result = GameResult.NONE
         return self._move_history[-1] if self._move_history else None
 
@@ -94,6 +98,8 @@ class Game:
         return 0  # 未终局默认
 
     def outcome_str(self) -> str:
+        if self._result == GameResult.NONE:
+            return "进行中"
         o = self.outcome()
         if o == 1:
             return "红方胜"

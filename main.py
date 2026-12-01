@@ -16,6 +16,7 @@ os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 
 import random
 import argparse
+from copy import deepcopy
 import numpy as np
 import torch
 
@@ -45,13 +46,9 @@ from self_play.buffer import ReplayBuffer
 from training.trainer import Trainer
 from training.arena import PitArena
 from training.checkpoint import (
-    save_checkpoint, load_checkpoint,
+    save_checkpoint, load_checkpoint, load_model,
     get_best_model_path, get_latest_model_path, get_iteration_path,
 )
-
-# GUI 对弈 (独立模块)
-from gui_play import run_gui
-
 
 def set_seed(seed: int = 42):
     random.seed(seed)
@@ -152,38 +149,44 @@ def cmd_train(args):
 
     # 尝试从检查点恢复
     start_iteration = 0
+    champion_iteration = None
     resume_optimizer_state = None
     resume_scheduler_state = None
     resume_global_step = 0
-    best_net = XiangqiNet(net_config).to(DEVICE)
-    best_net.load_state_dict(net.state_dict())  # 初始时 best=当前
+    state = None
 
     if os.path.exists(latest_model_path):
         print(f"[Main] Resuming from {latest_model_path}")
-        state = load_checkpoint(latest_model_path, DEVICE, net=net)
-        start_iteration = state.get('iteration', 0) + 1
+        state = load_checkpoint(latest_model_path, DEVICE)
+        start_iteration = state['iteration'] + 1
+
+    if state is not None and 'champion_iteration' in state:
+        champion_iteration = state['champion_iteration']
+        net.load_state_dict(state['model_state_dict'])
+    elif os.path.exists(best_model_path):
+        # 旧版在评估前保存 latest.pt，只从 best.pt 恢复已晋升的权重。
+        print(f"[Main] Loading best model from {best_model_path}")
+        champion_state = load_checkpoint(best_model_path, DEVICE, net=net)
+        champion_iteration = champion_state['iteration']
+        start_iteration = max(start_iteration, champion_iteration + 1)
+        if state is not None and state['iteration'] != champion_iteration:
+            state = None
+    else:
+        # 没有晋升记录时，用相同种子重建初始冠军。
+        print("[Main] Calibrating BatchNorm running stats...")
+        net.calibrate_batchnorm(DEVICE)
+        state = None
+
+    if state is not None:
         resume_optimizer_state = state.get('optimizer_state_dict')
         resume_scheduler_state = state.get('scheduler_state_dict')
         resume_global_step = state.get('global_step', 0)
-        print(f"[Main] Restored iter={start_iteration - 1}, "
-              f"optimizer={'✓' if resume_optimizer_state else '✗'}, "
-              f"scheduler={'✓' if resume_scheduler_state else '✗'}")
-
-    if os.path.exists(best_model_path):
-        print(f"[Main] Loading best model from {best_model_path}")
-        load_checkpoint(best_model_path, DEVICE, net=best_net)
 
     # 恢复经验回放缓冲区
     if start_iteration > 0 and os.path.exists(buffer_path):
         loaded = buffer.load(buffer_path)
         if loaded:
             print(f"[Main] Buffer restored: {buffer.stats()}")
-
-    # 新网络需校准 BN running stats，防止 eval 模式下归一化失效
-    if start_iteration == 0:
-        print("[Main] Calibrating BatchNorm running stats...")
-        net.calibrate_batchnorm(DEVICE)
-        best_net.load_state_dict(net.state_dict())  # 同步 BN stats 到 best
 
     # 初始预热: 用随机 NN + MCTS 生成一些初始数据
     if len(buffer) < buffer_config.min_size_for_training and start_iteration == 0:
@@ -227,63 +230,55 @@ def cmd_train(args):
         # ── Phase 2: 训练 ──
         print(f"[Main] Phase 2: Training ({train_config.steps_per_iteration} steps)")
         challenger = XiangqiNet(net_config).to(DEVICE)
-        challenger.load_state_dict(net.state_dict())  # 从当前最佳网络复制
+        challenger.load_state_dict(net.state_dict())  # 从当前冠军复制
 
         trainer = Trainer(challenger, buffer, train_config, DEVICE)
         if resume_optimizer_state is not None:
-            trainer.optimizer.load_state_dict(resume_optimizer_state)
-            resume_optimizer_state = None  # 仅首次恢复
+            # 挑战者训练时可能原地更新动量，保留一份与冠军匹配的状态。
+            trainer.optimizer.load_state_dict(deepcopy(resume_optimizer_state))
         if resume_scheduler_state is not None:
             trainer.scheduler.load_state_dict(resume_scheduler_state)
-            resume_scheduler_state = None
         trainer.global_step = resume_global_step
 
         metrics = trainer.train(ckpt_dir, iteration)
         print(f"  Training done: {metrics}")
 
-        # 持久化本轮状态，供下次续跑
-        resume_optimizer_state = trainer.optimizer.state_dict()
-        resume_scheduler_state = trainer.scheduler.state_dict()
-        resume_global_step = trainer.global_step
-
-        # 保存最新模型 + 缓冲区
-        save_checkpoint(
-            challenger, trainer.optimizer, iteration,
-            path=latest_model_path,
-            extra={'scheduler_state_dict': trainer.scheduler.state_dict(),
-                   'global_step': trainer.global_step},
-        )
-        buffer.save(buffer_path)
-
         # ── Phase 3: 评估 ──
         print(f"[Main] Phase 3: Arena evaluation ({arena_config.num_games} games)")
         arena = PitArena(encoder, arena_config, DEVICE)
-        result = arena.evaluate(best_net, challenger)
+        result = arena.evaluate(net, challenger)
         wr = result['challenger_win_rate']
+        promoted = wr >= arena_config.win_rate_threshold
 
-        if wr >= arena_config.win_rate_threshold:
+        if promoted:
             print(f"[Main] ✓ Challenger promoted! WR={wr:.3f} >= {arena_config.win_rate_threshold}")
-            best_net.load_state_dict(challenger.state_dict())
             net.load_state_dict(challenger.state_dict())  # 下一轮自对弈用新模型
-            save_checkpoint(best_net, None, iteration, path=best_model_path)
-
-            if not pipeline_config.save_latest_only:
-                save_checkpoint(
-                    best_net, None, iteration,
-                    path=get_iteration_path(ckpt_dir, iteration),
-                )
+            champion_iteration = iteration
+            resume_optimizer_state = trainer.optimizer.state_dict()
+            resume_scheduler_state = trainer.scheduler.state_dict()
+            resume_global_step = trainer.global_step
         else:
             print(f"[Main] ✗ Challenger rejected. WR={wr:.3f} < {arena_config.win_rate_threshold}")
-            # 继续用旧模型进行下一轮自对弈
 
-        # 定期保存检查点
-        if (iteration + 1) % 10 == 0:
-            save_checkpoint(
-                best_net, None, iteration,
-                path=get_iteration_path(ckpt_dir, iteration),
-            )
+        # 评估结束后保存可续跑状态，权重、优化器和调度器都对应当前冠军。
+        buffer.save(buffer_path)
+        checkpoint_extra = {
+            'champion_iteration': champion_iteration,
+            'scheduler_state_dict': resume_scheduler_state,
+            'global_step': resume_global_step,
+        }
+        if resume_optimizer_state is not None:
+            checkpoint_extra['optimizer_state_dict'] = resume_optimizer_state
+        save_checkpoint(net, None, iteration, path=latest_model_path, extra=checkpoint_extra)
 
-    print(f"\n[Main] Training complete! Best model: {best_model_path}")
+        if promoted:
+            save_checkpoint(net, None, iteration, path=best_model_path)
+        if (promoted and not pipeline_config.save_latest_only) or (iteration + 1) % 10 == 0:
+            save_checkpoint(net, None, iteration, path=get_iteration_path(ckpt_dir, iteration))
+
+    print(f"\n[Main] 训练结束，续跑检查点：{latest_model_path}")
+    if champion_iteration is not None:
+        print(f"[Main] 冠军模型：{best_model_path}")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -296,16 +291,16 @@ def cmd_play(args):
 
     encoder = MoveEncoder()
     net_config = NetworkConfig(vocab_size=encoder.vocab_size)
-    net = XiangqiNet(net_config).to(DEVICE)
-    net.eval()
 
     # 加载模型
     model_path = args.model or get_best_model_path(CHECKPOINT_DIR)
-    if os.path.exists(model_path):
+    if args.model or os.path.exists(model_path):
         print(f"[Play] Loading model: {model_path}")
-        load_checkpoint(model_path, DEVICE, net=net)
+        net, _ = load_model(model_path, DEVICE, net_config)
     else:
+        net = XiangqiNet(net_config).to(DEVICE)
         print(f"[Play] Warning: model not found at {model_path}, using random weights")
+    net.eval()
 
     # 选择人机颜色
     human_color = Color.RED if args.color == 'red' else Color.BLACK
@@ -313,7 +308,7 @@ def cmd_play(args):
 
     game = Game()
     play_mcts_config = MCTSConfig(
-        num_simulations=args.sims or 800,
+        num_simulations=args.sims,
         c_puct=mcts_config.c_puct,
         temperature=0.1,
     )
@@ -370,7 +365,7 @@ def cmd_play(args):
                 game.board, net, encoder, play_mcts_config,
                 DEVICE, add_noise=False,
             )
-            move = select_move_from_policy(pi, encoder, temperature=0.1)
+            move = select_move_from_policy(pi, encoder)
             print(f"AI plays: {move.to_ucci()}  [{move}]")
             game.make_move(move)
             print()
@@ -391,22 +386,20 @@ def cmd_evaluate(args):
     encoder = MoveEncoder()
     net_config = NetworkConfig(vocab_size=encoder.vocab_size)
 
-    model_a = XiangqiNet(net_config).to(DEVICE)
-    model_b = XiangqiNet(net_config).to(DEVICE)
-
     print(f"[Evaluate] Loading model A: {args.model_a}")
-    load_checkpoint(args.model_a, DEVICE, net=model_a)
+    model_a, _ = load_model(args.model_a, DEVICE, net_config)
     print(f"[Evaluate] Loading model B: {args.model_b}")
-    load_checkpoint(args.model_b, DEVICE, net=model_b)
+    model_b, _ = load_model(args.model_b, DEVICE, net_config)
 
     arena_cfg = ArenaConfig(
-        num_games=args.games or 200,
-        mcts_simulations=args.sims or 400,
+        num_games=args.games,
+        mcts_simulations=args.sims,
         temperature=0.1,
     )
     arena = PitArena(encoder, arena_cfg, DEVICE)
     result = arena.evaluate(model_a, model_b)
-    print(f"\nResult: Model A win rate = {result['challenger_win_rate']:.3f}")
+    print(f"\n模型 A 胜率：{result['champion_wins'] / result['n_games']:.3f}")
+    print(f"模型 B 胜率：{result['challenger_win_rate']:.3f}")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -419,13 +412,15 @@ def cmd_selfplay(args):
 
     encoder = MoveEncoder()
     net_config = NetworkConfig(vocab_size=encoder.vocab_size)
-    net = XiangqiNet(net_config).to(DEVICE)
-    net.eval()
 
     model_path = args.model or get_best_model_path(CHECKPOINT_DIR)
-    if os.path.exists(model_path):
+    if args.model or os.path.exists(model_path):
         print(f"[SelfPlay] Loading model: {model_path}")
-        load_checkpoint(model_path, DEVICE, net=net)
+        net, _ = load_model(model_path, DEVICE, net_config)
+    else:
+        net = XiangqiNet(net_config).to(DEVICE)
+        print(f"[SelfPlay] 未找到默认模型 {model_path}，使用随机权重")
+    net.eval()
 
     n_games = args.n_games or 100
     worker = SelfPlayWorker(net, encoder, mcts_config, self_play_config, DEVICE)
@@ -513,15 +508,16 @@ Examples:
         parser.print_help()
         return
 
-    commands = {
-        'train': cmd_train,
-        'play': cmd_play,
-        'evaluate': cmd_evaluate,
-        'selfplay': cmd_selfplay,
-        'gui': lambda a: run_gui(a),
-    }
-
-    commands[args.command](args)
+    if args.command == 'gui':
+        from gui_play import run_gui
+        run_gui(args)
+    else:
+        {
+            'train': cmd_train,
+            'play': cmd_play,
+            'evaluate': cmd_evaluate,
+            'selfplay': cmd_selfplay,
+        }[args.command](args)
 
 
 if __name__ == '__main__':

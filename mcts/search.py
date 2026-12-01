@@ -50,6 +50,8 @@ def run_mcts(root_state: Board, net: XiangqiNet, encoder: MoveEncoder,
     Returns:
         π: np.ndarray shape (vocab_size,) — 走法概率分布
     """
+    if config.num_simulations <= 0:
+        raise ValueError("MCTS 模拟次数必须大于 0")
     net.eval()
 
     # ── 1. 创建根节点 ──
@@ -67,7 +69,8 @@ def run_mcts(root_state: Board, net: XiangqiNet, encoder: MoveEncoder,
     legal_mask = encoder.legal_mask(legal_moves)
 
     with torch.no_grad():
-        policy_probs, root_value = net.inference(x, legal_mask)
+        policy_probs, _ = net.inference(x, legal_mask)
+    policy_probs = policy_probs.cpu().numpy()
 
     # 为每个合法走法创建子节点
     prior_dict = {}
@@ -113,14 +116,14 @@ def run_mcts(root_state: Board, net: XiangqiNet, encoder: MoveEncoder,
         leaf_moves = leaf_move_gen.legal_moves()
 
         # 检查终局
-        outcome = get_game_outcome(state, leaf_move_gen)
+        outcome = get_game_outcome(state, leaf_move_gen, halfmove_clock=state.halfmove_clock)
         if outcome != GameResult.NONE:
             if outcome == GameResult.DRAW:
                 value = 0.0
             elif outcome == GameResult.RED_WIN:
-                value = 1.0 if state.side_to_move.opponent() == Color.RED else -1.0
+                value = 1.0 if state.side_to_move == Color.RED else -1.0
             else:  # BLACK_WIN
-                value = 1.0 if state.side_to_move.opponent() == Color.BLACK else -1.0
+                value = 1.0 if state.side_to_move == Color.BLACK else -1.0
         else:
             # NN 评估
             board_t = board_to_tensor(state)
@@ -129,6 +132,7 @@ def run_mcts(root_state: Board, net: XiangqiNet, encoder: MoveEncoder,
 
             with torch.no_grad():
                 leaf_probs, value = net.inference(x, leaf_mask)
+            leaf_probs = leaf_probs.cpu().numpy()
 
             # 展开叶节点
             leaf_prior_dict = {}
@@ -165,12 +169,15 @@ def select_move_from_policy(pi: np.ndarray, encoder: MoveEncoder,
     Returns:
         采样的 Move
     """
+    peak = float(pi.max())
+    if not np.isfinite(peak) or peak <= 0:
+        raise ValueError("策略分布为空或无效")
     if temperature < 1e-8:
         # 确定性选择
         best_idx = int(np.argmax(pi))
     else:
         # 温度采样
-        pi_temp = np.power(pi, 1.0 / temperature)
+        pi_temp = np.power(pi.astype(np.float64) / peak, 1.0 / temperature)
         pi_temp /= pi_temp.sum()
         best_idx = int(np.random.choice(len(pi_temp), p=pi_temp))
 

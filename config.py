@@ -14,7 +14,14 @@ os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 
 # ── 设备 ────────────────────────────────────────────
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device_name = os.environ.get("XIANGQI_DEVICE", "auto").strip().lower()
+if device_name not in {"auto", "cuda", "cpu"}:
+    raise ValueError("XIANGQI_DEVICE 必须是 auto、cuda 或 cpu")
+if device_name == "auto":
+    device_name = "cuda" if torch.cuda.is_available() else "cpu"
+elif device_name == "cuda" and not torch.cuda.is_available():
+    raise RuntimeError("CUDA 不可用，请检查 NVIDIA 驱动和 PyTorch 的 CUDA 版本")
+DEVICE = torch.device(device_name)
 
 
 @dataclass

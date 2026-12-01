@@ -20,7 +20,8 @@ _zobrist_side: int  # 轮到黑方时异或此值
 def _init_zobrist():
     global _zobrist_piece, _zobrist_side
     _zobrist_piece = np.zeros((15, ROWS, COLS), dtype=np.uint64)
-    for p in range(15):
+    # 空格不参与哈希；只为实际棋子生成随机值。
+    for p in range(1, 15):
         for r in range(ROWS):
             for c in range(COLS):
                 _zobrist_piece[p, r, c] = _random.getrandbits(64)

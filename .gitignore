@@ -4,6 +4,9 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.venv/
+.pytest_cache/
+.codegraph/
 
 # 训练产物 (太大，不提交)
 checkpoints/

@@ -50,6 +50,7 @@ class SelfPlayWorker:
         """
         game = Game()
         examples: list[tuple[np.ndarray, np.ndarray, float]] = []
+        outcome: int | None = None
 
         move_count = 0
         while not game.is_over() and move_count < self.sp_config.max_moves:
@@ -78,9 +79,7 @@ class SelfPlayWorker:
             board_t = board_to_tensor(game.board)
             examples.append((board_t, pi, None))  # z 稍后填入
 
-            # 认输检测
-            # 取最大值对应的 move 和其 NN value
-            best_idx = int(np.argmax(pi))
+            # 认输检测：使用当前走子方视角的 NN value。
             board_t_copy = board_to_tensor(game.board)
             x = torch.from_numpy(board_t_copy).unsqueeze(0).to(self.device)
             legal_mask = self.encoder.legal_mask(game.legal_moves)
@@ -88,15 +87,20 @@ class SelfPlayWorker:
                 _, value = self.net.inference(x, legal_mask)
 
             if value < self.sp_config.resign_threshold:
+                # 认输时局面尚未由规则引擎结束，直接按认输方计算结果。
+                resigned_side = game.board.side_to_move
+                outcome = -1 if resigned_side == Color.RED else 1
                 break
 
             # 采样并执行走法
-            move = select_move_from_policy(pi, self.encoder, temperature)
+            move = select_move_from_policy(pi, self.encoder)
             game.make_move(move)
             move_count += 1
 
         # ── 填入 z 值 ──
-        outcome = game.outcome()  # 1=红胜, -1=黑胜, 0=和
+        if outcome is None:
+            # 达到 max_moves 的未结束对局按和棋处理。
+            outcome = game.outcome()  # 1=红胜, -1=黑胜, 0=和
         result_examples = []
         for board_t, pi, _ in examples:
             # 从该局面走子方视角调整 z

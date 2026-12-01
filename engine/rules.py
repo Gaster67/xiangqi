@@ -32,7 +32,7 @@ class RepetitionDetector:
         self._history[board.zobrist_hash] += 1
 
     def is_threefold(self, board: Board) -> bool:
-        return self._history.get(board.zobrist_hash, 0) >= 2  # 加上当前=3次
+        return self._history.get(board.zobrist_hash, 0) >= 3  # 当前局面已计入
 
     def clear(self) -> None:
         self._history.clear()

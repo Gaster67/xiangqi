@@ -4,6 +4,8 @@
 
 import os
 from collections import deque
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 
@@ -73,12 +75,22 @@ class ReplayBuffer:
         """保存缓冲区到压缩 .npz 文件。"""
         if len(self) == 0:
             return
-        np.savez_compressed(
-            path,
-            boards=np.array(list(self.boards)),
-            policies=np.array(list(self.policies)),
-            outcomes=np.array(list(self.outcomes)),
-        )
+        path = os.fspath(path)
+        if not path.endswith('.npz'):
+            path += '.npz'
+        parent = os.path.dirname(path) or '.'
+        with NamedTemporaryFile(dir=parent, suffix='.npz', delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            np.savez_compressed(
+                temporary_path,
+                boards=np.array(list(self.boards)),
+                policies=np.array(list(self.policies)),
+                outcomes=np.array(list(self.outcomes)),
+            )
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     def load(self, path: str) -> bool:
         """从 .npz 文件加载缓冲区。保留最近 max_size 条数据。"""
